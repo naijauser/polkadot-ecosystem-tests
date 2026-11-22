@@ -1,0 +1,890 @@
+/**
+ * E2E tests for the broker pallet on the coretime system parachains, Polkadot and Kusama.
+ *
+ * Tests are defined here, parametrized over relay/parachain datatypes, and each per-network module
+ * instantiates them with the appropriate chains.
+ *
+ * The broker's `AdminOrigin` is `EnsureRoot` on both chains, and the coretime chains have no scheduler.
+ * Root-only calls are therefore dispatched from the relay chain, via an XCM `Transact` with a `SuperUser`
+ * origin kind. The coretime chains accept both the relay chain and Asset Hub as superuser locations; the relay
+ * is used here because the broker also sends XCM to it (core count requests, core assignments), which some
+ * tests observe.
+ *
+ * A failed dispatch inside an XCM `Transact` does not fail the XCM program: the executor records the error and
+ * carries on. Root happy paths are thus asserted through their broker events or storage changes, and Root error
+ * paths through `DryRunApi.dry_run_call`, which returns the dispatch error directly.
+ *
+ * @module
+ */
+
+import { sendTransaction } from '@acala-network/chopsticks-testing'
+
+import { type Chain, captureSnapshot, createNetworks, testAccounts } from '@e2e-test/networks'
+import type { Client, RootTestTree } from '@e2e-test/shared'
+
+import type { SubmittableExtrinsic } from '@polkadot/api/types'
+import type { Result } from '@polkadot/types'
+import type { XcmRuntimeApisDryRunCallDryRunEffects, XcmRuntimeApisDryRunError } from '@polkadot/types/lookup'
+import type { HexString } from '@polkadot/util/types'
+
+import { assert, expect } from 'vitest'
+
+import {
+  checkSystemEvents,
+  createXcmTransactSend,
+  scheduleInlineCallWithOrigin,
+  type TestConfig,
+  testCallsViaForceBatch,
+} from './helpers/index.js'
+
+/// -------
+/// Types
+/// -------
+
+/**
+ * Per-chain broker settings that change which tests apply.
+ *
+ * Both coretime runtimes filter `purchase_credit` through their `BaseCallFilter`. Polkadot also filters
+ * `interlace`; Kusama does not.
+ */
+export interface BrokerTestConfig {
+  interlace: 'enabled' | 'filtered'
+}
+
+/// -------
+/// Helpers
+/// -------
+
+/**
+ * A core mask covering all 80 parts of a core.
+ */
+const FULL_CORE_MASK = '0xffffffffffffffffffff'
+
+/**
+ * Send an XCM message from the relay chain to the coretime parachain, with a `Transact` that executes `call`
+ * there as `Root`.
+ *
+ * The relay's `xcmPallet.send` is itself dispatched as `Root` through the relay scheduler, in the relay's next
+ * block. The caller must then build a relay block, followed by a coretime block, for the call to execute.
+ */
+async function sendXcmFromRelayToCoretime(
+  relayClient: Client<any, any>,
+  coretimeClient: Client<any, any>,
+  call: HexString,
+) {
+  const xcmTx = createXcmTransactSend(
+    relayClient,
+    {
+      parents: 0,
+      interior: {
+        X1: [{ Parachain: coretimeClient.config.paraId }],
+      },
+    },
+    call,
+    'SuperUser',
+  )
+
+  await scheduleInlineCallWithOrigin(
+    relayClient,
+    xcmTx.method.toHex(),
+    { system: 'Root' },
+    relayClient.config.properties.schedulerBlockProvider,
+  )
+}
+
+/**
+ * Dry-run `call` on the coretime chain with a `Root` origin, without building a block.
+ *
+ * Returns the runtime API's result unchanged, so the caller can assert on the dispatch outcome and emitted
+ * events.
+ */
+async function dryRunAsRoot(
+  coretimeClient: Client<any, any>,
+  call: SubmittableExtrinsic<'promise'>,
+): Promise<Result<XcmRuntimeApisDryRunCallDryRunEffects, XcmRuntimeApisDryRunError>> {
+  return (await coretimeClient.api.call.dryRunApi.dryRunCall({ System: 'Root' }, call.method.toHex(), 5)) as any
+}
+
+/// -------
+/// Tests: admin calls
+/// -------
+
+/**
+ * Test `configure`.
+ *
+ * 1. read the current broker configuration
+ * 2. build a new configuration that differs from it only in `renewalBump`
+ * 3. dispatch `configure` with the new configuration as `Root`, from the relay chain via XCM
+ * 4. check that the coretime chain processed the XCM message from its parent
+ * 5. check that the stored configuration equals the new one
+ * 6. dry-run `configure` as `Root` with a zero lead-in length, and check it fails with `InvalidConfig`
+ */
+async function configureTest(relayClient: Client<any, any>, coretimeClient: Client<any, any>) {
+  const api = coretimeClient.api
+
+  /// 1. read the current broker configuration
+
+  const configBeforeOpt = await api.query.broker.configuration()
+  assert(configBeforeOpt.isSome, 'broker configuration should be set on a live coretime chain')
+  const configBefore = configBeforeOpt.unwrap()
+
+  /// 2. build a new configuration that differs from it only in `renewalBump`
+
+  // `renewalBump` is a `Perbill`; adding 1% keeps it valid and makes the change visible.
+  const newRenewalBump = configBefore.renewalBump.toNumber() + 10_000_000
+  const newConfig = { ...(configBefore.toJSON() as Record<string, unknown>), renewalBump: newRenewalBump }
+
+  /// 3. dispatch `configure` with the new configuration as `Root`, from the relay chain via XCM
+
+  const configureTx = api.tx.broker.configure(newConfig as any)
+  await sendXcmFromRelayToCoretime(relayClient, coretimeClient, configureTx.method.toHex())
+
+  await relayClient.dev.newBlock()
+  await coretimeClient.dev.newBlock()
+
+  /// 4. check that the coretime chain processed the XCM message from its parent
+
+  // The message ID and weight depend on the encoded configuration, which follows live chain state.
+  await checkSystemEvents(coretimeClient, 'messageQueue')
+    .redact({ hex: true, number: 1 })
+    .toMatchSnapshot('coretime events after configure via XCM')
+
+  const events = await api.query.system.events()
+  const processedEvents = events.filter(({ event }) => event.section === 'messageQueue' && event.method === 'Processed')
+  expect(processedEvents.length, 'exactly one XCM message should be processed').toBe(1)
+  const processed = processedEvents[0].event
+  assert(api.events.messageQueue.Processed.is(processed))
+  // PJS types this event with the relay chain's message origin; on a parachain it decodes to cumulus'
+  // `AggregateMessageOrigin`, where DMP messages come from `Parent`.
+  expect(processed.data.origin.toJSON()).toEqual({ parent: null })
+  expect(processed.data.success.isTrue).toBe(true)
+
+  /// 5. check that the stored configuration equals the new one
+
+  // `configure` emits no event, so the stored configuration is the only evidence that the `Transact`
+  // dispatch succeeded.
+  const configAfter = (await api.query.broker.configuration()).unwrap()
+  expect(configAfter.renewalBump.toNumber()).toBe(newRenewalBump)
+  expect(configAfter.toJSON()).toEqual(newConfig)
+
+  /// 6. dry-run `configure` as `Root` with a zero lead-in length, and check it fails with `InvalidConfig`
+
+  const invalidConfigureTx = api.tx.broker.configure({ ...newConfig, leadinLength: 0 } as any)
+  const dryRunResult = await dryRunAsRoot(coretimeClient, invalidConfigureTx)
+  assert(dryRunResult.isOk, 'dry run API call should succeed')
+
+  const executionResult = dryRunResult.asOk.executionResult
+  assert(executionResult.isErr, '`configure` with a zero lead-in length should fail')
+  const dispatchError = executionResult.asErr.error
+  assert(dispatchError.isModule)
+  expect(api.errors.broker.InvalidConfig.is(dispatchError.asModule)).toBe(true)
+}
+
+/**
+ * Test that every `Root`-only broker call rejects a signed origin.
+ *
+ * 1. build each of the 14 calls guarded by `AdminOrigin`, with arguments that are otherwise irrelevant, since
+ *    the origin is checked first
+ * 2. submit them from Alice in a `utility.forceBatch`, so each is dispatched and fails independently
+ * 3. check that each call failed with `BadOrigin`
+ */
+async function adminCallsRejectSignedOriginTest(coretimeClient: Client<any, any>) {
+  const api = coretimeClient.api
+  const alice = testAccounts.alice
+
+  /// 1. build each of the 14 calls guarded by `AdminOrigin`
+
+  const configuration = (await api.query.broker.configuration()).unwrap()
+  const schedule = [{ mask: FULL_CORE_MASK, assignment: 'Pool' }]
+  const regionId = { begin: 0, core: 0, mask: FULL_CORE_MASK }
+
+  const adminCalls = [
+    api.tx.broker.configure(configuration),
+    api.tx.broker.reserve(schedule),
+    api.tx.broker.unreserve(0),
+    api.tx.broker.setLease(2000, 0),
+    api.tx.broker.startSales(1, 0),
+    api.tx.broker.requestCoreCount(1),
+    api.tx.broker.notifyCoreCount(1),
+    api.tx.broker.notifyRevenue({ until: 0, amount: 0 }),
+    api.tx.broker.forceReserve(schedule, 0),
+    api.tx.broker.removeLease(2000),
+    api.tx.broker.removeAssignment(regionId),
+    api.tx.broker.removePotentialRenewal(0, 0),
+    api.tx.broker.forceTransfer(regionId, alice.address),
+    api.tx.broker.swapLeases(2000, 2001),
+  ]
+
+  /// 2. submit them from Alice in a `utility.forceBatch`
+
+  const forceBatchTx = api.tx.utility.forceBatch(adminCalls)
+  await sendTransaction(forceBatchTx.signAsync(alice))
+
+  await coretimeClient.dev.newBlock()
+
+  /// 3. check that each call failed with `BadOrigin`
+
+  await checkSystemEvents(coretimeClient, 'utility').toMatchSnapshot('events of admin calls with a signed origin')
+
+  const events = await api.query.system.events()
+  const itemFailedEvents = events.filter(({ event }) => event.section === 'utility' && event.method === 'ItemFailed')
+  expect(itemFailedEvents.length, 'every admin call should fail').toBe(adminCalls.length)
+
+  for (const { event } of itemFailedEvents) {
+    assert(api.events.utility.ItemFailed.is(event))
+    expect(event.data.error.isBadOrigin).toBe(true)
+  }
+}
+
+/**
+ * Test `reserve` and `unreserve`.
+ *
+ * 1. dispatch `reserve` with a pool workload as `Root`, and check `ReservationMade { index, workload }`
+ * 2. check that `Reservations` grew by one, with the workload last
+ * 3. dispatch `unreserve` for that index as `Root`, and check `ReservationCancelled { index, workload }`
+ * 4. dry-run `unreserve` as `Root` with an index past the end, and check `UnknownReservation`
+ * 5. fill `Reservations` to `MaxReservedCores`, dry-run `reserve` as `Root`, and check `TooManyReservations`
+ */
+async function reserveUnreserveTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test `force_reserve`.
+ *
+ * 1. dispatch `force_reserve` with a workload and core as `Root`, and check `ReservationMade`
+ * 2. check that `ForceReservations` contains the workload
+ * 3. check that `Workplan` holds the workload at the next timeslice for that core, if it precedes the sale's
+ *    region start
+ * 4. remove `SaleInfo` from storage, dry-run `force_reserve` as `Root`, and check `NoSales`
+ */
+async function forceReserveTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test `set_lease`, `swap_leases` and `remove_lease`.
+ *
+ * 1. dispatch `set_lease` for two tasks as `Root`, and check `Leased { task, until }` for each
+ * 2. dispatch `swap_leases` for the two tasks as `Root`, and check that their entries in `Leases` swapped
+ *    (`swap_leases` emits no event)
+ * 3. dispatch `remove_lease` for one task as `Root`, and check `LeaseRemoved { task }`
+ * 4. dry-run `set_lease` as `Root` with `until` at or before the current timeslice, and check `AlreadyExpired`
+ * 5. dry-run `remove_lease` as `Root` for a task with no lease, and check `LeaseNotFound`
+ * 6. fill `Leases` to `MaxLeasedCores`, dry-run `set_lease` as `Root`, and check `TooManyLeases`
+ */
+async function leasesTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test `start_sales`.
+ *
+ * 1. dispatch `start_sales` with an end price and extra cores as `Root`
+ * 2. check `CoreCountRequested`, `SalesStarted { price, coreCount }` and `SaleInitialized`
+ * 3. check the new `SaleInfo` and `Status`
+ * 4. remove `Configuration` from storage, dry-run `start_sales` as `Root`, and check `Uninitialized`
+ */
+async function startSalesTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test `notify_core_count`.
+ *
+ * 1. dispatch `notify_core_count` as `Root`, and check that `CoreCountInbox` holds the count (no event)
+ * 2. build another coretime block, and check `CoreCountChanged { coreCount }`
+ * 3. check that `Status.coreCount` equals the count and `CoreCountInbox` is empty
+ */
+async function notifyCoreCountTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test `notify_revenue`.
+ *
+ * 1. inject an `InstaPoolHistory` entry with private contributions at a committed timeslice, and fund the
+ *    broker pallet account
+ * 2. dispatch `notify_revenue` for that timeslice as `Root`, and check that `RevenueInbox` holds it (no event)
+ * 3. build another coretime block, and check `ClaimsReady { when, systemPayout, privatePayout }`
+ * 4. notify revenue again for the same timeslice, and check `HistoryIgnored { when, revenue }`
+ * 5. notify revenue for a timeslice with no private contributions, and check `HistoryDropped { when, revenue }`
+ */
+async function notifyRevenueTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test `remove_assignment`.
+ *
+ * 1. purchase a region and assign it provisionally to a task
+ * 2. dispatch `remove_assignment` for the region as `Root`, and check `AssignmentRemoved { regionId }`
+ * 3. check that the `Workplan` entry is gone
+ * 4. dry-run `remove_assignment` as `Root` for the same region, and check `AssignmentNotFound`
+ */
+async function removeAssignmentTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test `remove_potential_renewal`.
+ *
+ * 1. pick a live `PotentialRenewals` entry
+ * 2. dispatch `remove_potential_renewal` for it as `Root`, and check `PotentialRenewalRemoved { core, timeslice }`
+ * 3. check that the entry is gone
+ * 4. dry-run `remove_potential_renewal` as `Root` for the same entry, and check `UnknownRenewal`
+ */
+async function removePotentialRenewalTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test `force_transfer`.
+ *
+ * 1. purchase a region as Alice
+ * 2. dispatch `force_transfer` of the region to Bob as `Root`, and check
+ *    `Transferred { regionId, duration, oldOwner, owner }`
+ * 3. check that Bob owns the region
+ * 4. dry-run `force_transfer` as `Root` for an unknown region, and check `UnknownRegion`
+ */
+async function forceTransferTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/// -------
+/// Tests: market
+/// -------
+
+/**
+ * Test a full sale lifecycle, from the start of sales to a purchase.
+ *
+ * 1. dispatch `start_sales` as `Root`, and check `SalesStarted` and `SaleInitialized`
+ * 2. purchase before the sale starts, and check `TooEarly`
+ * 3. move the relay block number past the end of the lead-in, so the price equals the end price
+ * 4. purchase with a price limit below the price, and check `Overpriced`
+ * 5. purchase as Alice, and check `Purchased { who, regionId, price, duration }`
+ * 6. check that Alice's balance fell by `price`, she owns the region, and `SaleInfo.coresSold` rose by one
+ * 7. set `coresSold` to `coresOffered`, purchase again, and check `SoldOut`
+ */
+async function saleLifecycleTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test `renew`.
+ *
+ * 1. pick a live `PotentialRenewals` entry at the sale's region start, with a complete workload
+ * 2. renew its core as Alice, and check `Renewed { who, oldCore, core, price, begin, duration, workload }`
+ * 3. check that Alice's balance fell by `price`
+ * 4. renew a core with no potential renewal, and check `NotAllowed`
+ */
+async function renewTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test `transfer`.
+ *
+ * 1. purchase a region as Alice
+ * 2. transfer it to Bob, and check `Transferred { regionId, duration, oldOwner, owner }`
+ * 3. check that Bob owns the region
+ * 4. transfer it as Charlie, and check `NotOwner`
+ * 5. transfer an unknown region, and check `UnknownRegion`
+ */
+async function transferTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test `partition`.
+ *
+ * 1. purchase a region as Alice
+ * 2. partition it at its midpoint, and check `Partitioned { oldRegionId, newRegionIds }`
+ * 3. check that both new regions exist and the old one is gone
+ * 4. partition at or before the region's start, and check `PivotTooEarly`
+ * 5. partition at or after the region's end, and check `PivotTooLate`
+ * 6. partition as Charlie, and check `NotOwner`
+ */
+async function partitionTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test `interlace`, on chains that do not filter it.
+ *
+ * 1. purchase a region as Alice
+ * 2. interlace it with half its mask, and check `Interlaced { oldRegionId, newRegionIds }`
+ * 3. check that both new regions exist, with complementary masks
+ * 4. interlace with a pivot outside the region's mask, and check `ExteriorPivot`
+ * 5. interlace with an empty pivot, and check `VoidPivot`
+ * 6. interlace with the region's full mask, and check `CompletePivot`
+ * 7. interlace as Charlie, and check `NotOwner`
+ */
+async function interlaceTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/// -------
+/// Tests: assignment and pool
+/// -------
+
+/**
+ * Test `assign`, provisionally and then finally.
+ *
+ * 1. purchase a region as Alice
+ * 2. assign it provisionally to a task, and check `Assigned { regionId, task, duration }` and the `Workplan` entry
+ * 3. assign it finally, and check `Assigned` and `Renewable { core, price, begin, workload }`
+ * 4. check that a `PotentialRenewals` entry exists at the region's end, and the region is gone from `Regions`
+ * 5. assign a region as Charlie, and check `NotOwner`
+ * 6. assign an unknown region, and check `UnknownRegion`
+ */
+async function assignTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test `pool`.
+ *
+ * 1. purchase a region as Alice
+ * 2. pool it finally with Bob as payee, and check `Pooled { regionId, duration }`
+ * 3. check the `InstaPoolContribution` entry and the `InstaPoolIo` changes at the region's start and end
+ * 4. pool a region as Charlie, and check `NotOwner`
+ * 5. pool an unknown region, and check `UnknownRegion`
+ */
+async function poolTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test revenue claiming from the instantaneous pool.
+ *
+ * 1. inject a pool contribution and a matching `InstaPoolHistory` entry at a committed timeslice, and fund the
+ *    broker pallet account
+ * 2. dispatch `notify_revenue` for that timeslice as `Root`
+ * 3. build another coretime block, and check `ClaimsReady`
+ * 4. claim revenue for the region, and check `RevenueClaimBegun`, `RevenueClaimItem` and
+ *    `RevenueClaimPaid { who, amount, next }`
+ * 5. check that the payee's balance rose by `amount`
+ * 6. claim with zero timeslices, and check `NoClaimTimeslices`
+ * 7. claim for a region with no contribution, and check `UnknownContribution`
+ */
+async function claimRevenueTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/// -------
+/// Tests: auto-renewal
+/// -------
+
+/**
+ * Test disabling and re-enabling auto-renewal on a live record.
+ *
+ * 1. pick a live `AutoRenewals` entry `{ core, task }`
+ * 2. disable auto-renewal as the task's sovereign account, and check `AutoRenewalDisabled { core, task }`.
+ *    The sovereign account is `"sibl"` followed by the task ID as a little-endian `u32`, zero-padded to
+ *    32 bytes. Dispatch as it with `utility.dispatchAs`, sent as `Root`; errors then surface in
+ *    `utility.DispatchedAs { result }`
+ * 3. check that the entry is gone
+ * 4. enable auto-renewal as the sovereign account, with the workload end hint taken from `PotentialRenewals`,
+ *    and check `AutoRenewalEnabled { core, task }`
+ * 5. check that the entry is back
+ */
+async function autoRenewalDisableEnableTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test that only a task's sovereign account can change its auto-renewal.
+ *
+ * 1. enable auto-renewal for a task as Alice, and check `NoPermission`
+ * 2. disable auto-renewal for a task as Alice, and check `NoPermission`
+ */
+async function autoRenewalWrongCallerTest(_coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test auto-renewal state errors.
+ *
+ * 1. as a task's sovereign account, disable auto-renewal where none is enabled, and check
+ *    `AutoRenewalNotEnabled`
+ * 2. enable it with no renewal record at the sale's region start and no hint, and check `TaskNotInWorkload`
+ * 3. enable it with a hint pointing at no renewal record, and check `NotAllowed`
+ */
+async function autoRenewalStateErrorsTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/// -------
+/// Tests: cleanup
+/// -------
+
+/**
+ * Test `drop_region`.
+ *
+ * 1. inject a region that ended at or before the last committed timeslice
+ * 2. drop it as Charlie, and check `RegionDropped { regionId, duration }`
+ * 3. check that the region is gone
+ * 4. drop a region that has not ended, and check `StillValid`
+ * 5. drop an unknown region, and check `UnknownRegion`
+ */
+async function dropRegionTest(_coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test `drop_contribution`.
+ *
+ * 1. inject a pool contribution whose end plus the contribution timeout precedes the last committed timeslice
+ * 2. drop it as Charlie, and check `ContributionDropped { regionId }`
+ * 3. drop a contribution still within the timeout, and check `StillValid`
+ * 4. drop an unknown contribution, and check `UnknownContribution`
+ */
+async function dropContributionTest(_coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test `drop_history`.
+ *
+ * 1. inject an `InstaPoolHistory` entry older than the contribution timeout
+ * 2. drop it as Charlie, and check `HistoryDropped { when, revenue }`
+ * 3. drop a history entry within the timeout, and check `StillValid`
+ * 4. drop a timeslice with no history, and check `NoHistory`
+ */
+async function dropHistoryTest(_coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/**
+ * Test `drop_renewal`.
+ *
+ * 1. inject a `PotentialRenewals` entry at or before the last committed timeslice
+ * 2. drop it as Charlie, and check `PotentialRenewalDropped { core, when }`
+ * 3. drop a live renewal at the sale's region start, and check `StillValid`
+ * 4. drop an unknown renewal, and check `UnknownRenewal`
+ */
+async function dropRenewalTest(_coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/// -------
+/// Tests: cross-chain
+/// -------
+
+/**
+ * Test that a core count request from the broker reaches the relay chain.
+ *
+ * 1. dispatch `request_core_count` as `Root`, and check `CoreCountRequested { coreCount }`
+ * 2. build a relay block, and check that the relay processed the coretime chain's UMP message
+ * 3. check that the relay's pending configuration holds the requested core count
+ */
+async function coreCountRequestReachesRelayTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
+  throw new Error('not implemented')
+}
+
+/// -------
+/// Tests: call filter
+/// -------
+
+/**
+ * Test that the coretime runtime's call filter blocks the expected broker calls.
+ *
+ * 1. build `purchase_credit`, and `interlace` if the chain filters it
+ * 2. submit them from Alice in a `utility.forceBatch`, and check that each failed with `CallFiltered`
+ * 3. on chains that do not filter `interlace`, submit it alone, and check that it fails with an error other than
+ *    `CallFiltered`
+ */
+async function filteredCallsTest(coretimeClient: Client<any, any>, brokerCfg: BrokerTestConfig) {
+  const api = coretimeClient.api
+  const alice = testAccounts.alice
+
+  /// 1. build `purchase_credit`, and `interlace` if the chain filters it
+
+  // No region exists with this ID, so an unfiltered `interlace` fails with `UnknownRegion`.
+  const regionId = { begin: 0, core: 0, mask: FULL_CORE_MASK }
+  const interlaceTx = api.tx.broker.interlace(regionId, '0xffffffffff0000000000')
+  const purchaseCreditTx = api.tx.broker.purchaseCredit(api.consts.broker.minimumCreditPurchase, alice.address)
+
+  const filteredCalls = brokerCfg.interlace === 'filtered' ? [purchaseCreditTx, interlaceTx] : [purchaseCreditTx]
+
+  /// 2. submit them from Alice in a `utility.forceBatch`, and check that each failed with `CallFiltered`
+
+  await testCallsViaForceBatch(coretimeClient, 'Broker', filteredCalls, alice, 'Filtered')
+  await checkSystemEvents(coretimeClient, 'utility').toMatchSnapshot('events of filtered broker calls')
+
+  /// 3. on chains that do not filter `interlace`, submit it alone, and check that it fails with an error other
+  ///    than `CallFiltered`
+
+  if (brokerCfg.interlace === 'enabled') {
+    await testCallsViaForceBatch(coretimeClient, 'Broker', [interlaceTx], alice, 'NotFiltered')
+    await checkSystemEvents(coretimeClient, 'utility').toMatchSnapshot('events of unfiltered interlace')
+  }
+}
+
+/// -------
+/// Test tree
+/// -------
+
+/**
+ * Broker E2E test tree.
+ *
+ * Tests flagged `skip` are not yet implemented.
+ *
+ * @param relayChain Relay chain from which `Root` calls are sent to the coretime chain via XCM.
+ * @param coretimeChain Coretime parachain hosting the broker pallet.
+ * @param testConfig Suite name.
+ * @param brokerCfg Per-chain broker settings.
+ */
+export function baseBrokerE2ETests<
+  TCustomRelay extends Record<string, unknown> | undefined,
+  TInitStoragesRelay extends Record<string, Record<string, any>> | undefined,
+  TCustomPara extends Record<string, unknown> | undefined,
+  TInitStoragesPara extends Record<string, Record<string, any>> | undefined,
+>(
+  relayChain: Chain<TCustomRelay, TInitStoragesRelay>,
+  coretimeChain: Chain<TCustomPara, TInitStoragesPara>,
+  testConfig: TestConfig,
+  brokerCfg: BrokerTestConfig,
+): RootTestTree {
+  let relayClient!: Client<TCustomRelay, TInitStoragesRelay>
+  let coretimeClient!: Client<TCustomPara, TInitStoragesPara>
+  let restoreSnapshot: () => Promise<void>
+
+  const notImplemented = { skip: true }
+
+  return {
+    kind: 'describe',
+    label: testConfig.testSuiteName,
+    beforeAll: async () => {
+      ;[relayClient, coretimeClient] = await createNetworks(relayChain, coretimeChain)
+      restoreSnapshot = captureSnapshot(coretimeClient, relayClient)
+    },
+    beforeEach: async () => {
+      await restoreSnapshot()
+      for (const c of [relayClient, coretimeClient]) {
+        const blockNumber = (await c.api.rpc.chain.getHeader()).number.toNumber()
+        await c.dev.setHead(blockNumber)
+      }
+    },
+    afterAll: async () => {
+      for (const c of [coretimeClient, relayClient]) {
+        await c.api.disconnect().catch(() => {})
+        await c.teardown().catch(() => {})
+      }
+    },
+    children: [
+      {
+        kind: 'describe',
+        label: 'admin calls',
+        children: [
+          {
+            kind: 'test',
+            label: 'configure via XCM from the relay works, and rejects an invalid configuration',
+            testFn: async () => await configureTest(relayClient, coretimeClient),
+          },
+          {
+            kind: 'test',
+            label: 'admin calls reject a signed origin',
+            testFn: async () => await adminCallsRejectSignedOriginTest(coretimeClient),
+          },
+          {
+            kind: 'test',
+            label: 'reserve and unreserve a workload',
+            testFn: async () => await reserveUnreserveTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'force-reserve a workload',
+            testFn: async () => await forceReserveTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'set, swap and remove leases',
+            testFn: async () => await leasesTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'start sales',
+            testFn: async () => await startSalesTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'notify core count',
+            testFn: async () => await notifyCoreCountTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'notify revenue',
+            testFn: async () => await notifyRevenueTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'remove an assignment',
+            testFn: async () => await removeAssignmentTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'remove a potential renewal',
+            testFn: async () => await removePotentialRenewalTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'force-transfer a region',
+            testFn: async () => await forceTransferTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+        ],
+      },
+      {
+        kind: 'describe',
+        label: 'market',
+        children: [
+          {
+            kind: 'test',
+            label: 'full sale lifecycle, from start of sales to purchase',
+            testFn: async () => await saleLifecycleTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'renew a core',
+            testFn: async () => await renewTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'transfer a region',
+            testFn: async () => await transferTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'partition a region',
+            testFn: async () => await partitionTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+          ...(brokerCfg.interlace === 'enabled'
+            ? [
+                {
+                  kind: 'test' as const,
+                  label: 'interlace a region',
+                  testFn: async () => await interlaceTest(relayClient, coretimeClient),
+                  flags: notImplemented,
+                },
+              ]
+            : []),
+        ],
+      },
+      {
+        kind: 'describe',
+        label: 'assignment and pool',
+        children: [
+          {
+            kind: 'test',
+            label: 'assign a region provisionally, then finally',
+            testFn: async () => await assignTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'pool a region',
+            testFn: async () => await poolTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'claim revenue from the instantaneous pool',
+            testFn: async () => await claimRevenueTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+        ],
+      },
+      {
+        kind: 'describe',
+        label: 'auto-renewal',
+        children: [
+          {
+            kind: 'test',
+            label: 'disable and re-enable auto-renewal as the task sovereign account',
+            testFn: async () => await autoRenewalDisableEnableTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'auto-renewal changes by a non-sovereign account fail',
+            testFn: async () => await autoRenewalWrongCallerTest(coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'auto-renewal state errors',
+            testFn: async () => await autoRenewalStateErrorsTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+        ],
+      },
+      {
+        kind: 'describe',
+        label: 'cleanup',
+        children: [
+          {
+            kind: 'test',
+            label: 'drop an expired region',
+            testFn: async () => await dropRegionTest(coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'drop an expired pool contribution',
+            testFn: async () => await dropContributionTest(coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'drop expired pool history',
+            testFn: async () => await dropHistoryTest(coretimeClient),
+            flags: notImplemented,
+          },
+          {
+            kind: 'test',
+            label: 'drop an expired potential renewal',
+            testFn: async () => await dropRenewalTest(coretimeClient),
+            flags: notImplemented,
+          },
+        ],
+      },
+      {
+        kind: 'describe',
+        label: 'cross-chain',
+        children: [
+          {
+            kind: 'test',
+            label: 'core count request reaches the relay chain',
+            testFn: async () => await coreCountRequestReachesRelayTest(relayClient, coretimeClient),
+            flags: notImplemented,
+          },
+        ],
+      },
+      {
+        kind: 'describe',
+        label: 'call filter',
+        children: [
+          {
+            kind: 'test',
+            label: 'filtered broker calls fail with CallFiltered',
+            testFn: async () => await filteredCallsTest(coretimeClient, brokerCfg),
+          },
+        ],
+      },
+    ],
+  }
+}
