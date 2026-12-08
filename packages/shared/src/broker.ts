@@ -23,7 +23,7 @@ import { type Chain, captureSnapshot, createNetworks, testAccounts } from '@e2e-
 import type { Client, RootTestTree } from '@e2e-test/shared'
 
 import type { SubmittableExtrinsic } from '@polkadot/api/types'
-import type { Result, Vec } from '@polkadot/types'
+import type { Result, u16, u32, Vec } from '@polkadot/types'
 import type {
   PalletBrokerScheduleItem,
   XcmRuntimeApisDryRunCallDryRunEffects,
@@ -988,25 +988,150 @@ async function notifyRevenueTest(relayClient: Client<any, any>, coretimeClient: 
 /**
  * Test `remove_assignment`.
  *
- * 1. purchase a region and assign it provisionally to a task
- * 2. dispatch `remove_assignment` for the region as `Root`, and check `AssignmentRemoved { regionId }`
+ * 1. write a `Workplan` entry assigning a whole core to a task at a future timeslice
+ * 2. dispatch `remove_assignment` for the region at that timeslice and core as `Root`, and check
+ *    `AssignmentRemoved { regionId }`
  * 3. check that the `Workplan` entry is gone
  * 4. dry-run `remove_assignment` as `Root` for the same region, and check `AssignmentNotFound`
  */
-async function removeAssignmentTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
-  throw new Error('not implemented')
+async function removeAssignmentTest(relayClient: Client<any, any>, coretimeClient: Client<any, any>) {
+  const api = coretimeClient.api
+
+  // `remove_assignment` only looks up `Workplan` by the region's `begin` and `core`, so the entry is written
+  // directly; assigning a region through a sale is covered by the market tests. The timeslice is far past the
+  // live one and the core index is above the live core count, so the broker's tick never processes the entry,
+  // and both are fixed so the snapshot is stable.
+  const begin = 1_000_000
+  const core = 999
+  const task = 9999
+  const regionId = { begin, core, mask: FULL_CORE_MASK }
+  const schedule = [{ mask: FULL_CORE_MASK, assignment: { Task: task } }]
+  const scheduleJson = [{ mask: FULL_CORE_MASK, assignment: { task } }]
+
+  /// 1. write a `Workplan` entry assigning a whole core to a task at a future timeslice
+
+  expect((await api.query.broker.workplan([begin, core])).isNone).toBe(true)
+  await coretimeClient.dev.setStorage({
+    Broker: {
+      Workplan: [[[[begin, core]], schedule]],
+    },
+  })
+
+  const workplanBefore = await api.query.broker.workplan([begin, core])
+  assert(workplanBefore.isSome, '`Workplan` should hold the written entry')
+  expect(workplanBefore.unwrap().toJSON()).toEqual(scheduleJson)
+
+  /// 2. dispatch `remove_assignment` for the region at that timeslice and core as `Root`, and check
+  ///    `AssignmentRemoved { regionId }`
+
+  const removeAssignmentTx = api.tx.broker.removeAssignment(regionId)
+  await sendXcmFromRelayToCoretime(relayClient, coretimeClient, removeAssignmentTx.method.toHex())
+
+  await relayClient.dev.newBlock()
+  await coretimeClient.dev.newBlock()
+
+  await checkSystemEvents(coretimeClient, 'broker').toMatchSnapshot('events after remove assignment via XCM')
+
+  const events = await api.query.system.events()
+  const assignmentRemovedEvents = events.filter(
+    ({ event }) => event.section === 'broker' && event.method === 'AssignmentRemoved',
+  )
+  expect(assignmentRemovedEvents.length, '`remove_assignment` should emit one `AssignmentRemoved`').toBe(1)
+  const assignmentRemoved = assignmentRemovedEvents[0].event
+  assert(api.events.broker.AssignmentRemoved.is(assignmentRemoved))
+  expect(assignmentRemoved.data.regionId.toJSON()).toEqual(regionId)
+
+  /// 3. check that the `Workplan` entry is gone
+
+  expect((await api.query.broker.workplan([begin, core])).isNone).toBe(true)
+
+  /// 4. dry-run `remove_assignment` as `Root` for the same region, and check `AssignmentNotFound`
+
+  const notFoundResult = await dryRunAsRoot(coretimeClient, removeAssignmentTx)
+  assert(notFoundResult.isOk, 'dry run API call should succeed')
+
+  const notFoundExecution = notFoundResult.asOk.executionResult
+  assert(notFoundExecution.isErr, '`remove_assignment` with no `Workplan` entry should fail')
+  const notFoundError = notFoundExecution.asErr.error
+  assert(notFoundError.isModule)
+  expect(api.errors.broker.AssignmentNotFound.is(notFoundError.asModule)).toBe(true)
 }
 
 /**
  * Test `remove_potential_renewal`.
  *
- * 1. pick a live `PotentialRenewals` entry
- * 2. dispatch `remove_potential_renewal` for it as `Root`, and check `PotentialRenewalRemoved { core, timeslice }`
+ * 1. write a `PotentialRenewals` entry for a core at a future timeslice
+ * 2. dispatch `remove_potential_renewal` for that core and timeslice as `Root`, and check
+ *    `PotentialRenewalRemoved { core, timeslice }`
  * 3. check that the entry is gone
- * 4. dry-run `remove_potential_renewal` as `Root` for the same entry, and check `UnknownRenewal`
+ * 4. dry-run `remove_potential_renewal` as `Root` for the same core and timeslice, and check `UnknownRenewal`
  */
-async function removePotentialRenewalTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
-  throw new Error('not implemented')
+async function removePotentialRenewalTest(relayClient: Client<any, any>, coretimeClient: Client<any, any>) {
+  const api = coretimeClient.api
+
+  // `remove_potential_renewal` only looks up `PotentialRenewals` by core and timeslice, so the entry is written
+  // directly. Fixed values keep the snapshot stable, and do not depend on which renewals are live. The core
+  // index is above the live core count and the timeslice is far past the live one, so no live renewal or sale
+  // rotation touches the entry.
+  const core = 999
+  const when = 1_000_000
+  const task = 9999
+  const record = {
+    price: 10_000_000_000n,
+    completion: { Complete: [{ mask: FULL_CORE_MASK, assignment: { Task: task } }] },
+  }
+
+  /// 1. write a `PotentialRenewals` entry for a core at a future timeslice
+
+  expect((await api.query.broker.potentialRenewals({ core, when })).isNone).toBe(true)
+  await coretimeClient.dev.setStorage({
+    Broker: {
+      PotentialRenewals: [[[{ core, when }], record]],
+    },
+  })
+
+  const renewalBefore = await api.query.broker.potentialRenewals({ core, when })
+  assert(renewalBefore.isSome, '`PotentialRenewals` should hold the written entry')
+  expect(renewalBefore.unwrap().price.toBigInt()).toBe(record.price)
+  expect(renewalBefore.unwrap().completion.isComplete).toBe(true)
+
+  /// 2. dispatch `remove_potential_renewal` for that core and timeslice as `Root`, and check
+  ///    `PotentialRenewalRemoved { core, timeslice }`
+
+  const removeRenewalTx = api.tx.broker.removePotentialRenewal(core, when)
+  await sendXcmFromRelayToCoretime(relayClient, coretimeClient, removeRenewalTx.method.toHex())
+
+  await relayClient.dev.newBlock()
+  await coretimeClient.dev.newBlock()
+
+  await checkSystemEvents(coretimeClient, 'broker').toMatchSnapshot('events after remove potential renewal via XCM')
+
+  const events = await api.query.system.events()
+  const renewalRemovedEvents = events.filter(
+    ({ event }) => event.section === 'broker' && event.method === 'PotentialRenewalRemoved',
+  )
+  expect(renewalRemovedEvents.length, '`remove_potential_renewal` should emit one `PotentialRenewalRemoved`').toBe(1)
+  const renewalRemoved = renewalRemovedEvents[0].event
+  assert(api.events.broker.PotentialRenewalRemoved.is(renewalRemoved))
+  // The bundled PJS type augmentation predates `PotentialRenewalRemoved`, so its fields are typed here.
+  const renewalRemovedData = renewalRemoved.data as unknown as { core: u16; timeslice: u32 }
+  expect(renewalRemovedData.core.toNumber()).toBe(core)
+  expect(renewalRemovedData.timeslice.toNumber()).toBe(when)
+
+  /// 3. check that the entry is gone
+
+  expect((await api.query.broker.potentialRenewals({ core, when })).isNone).toBe(true)
+
+  /// 4. dry-run `remove_potential_renewal` as `Root` for the same core and timeslice, and check `UnknownRenewal`
+
+  const unknownResult = await dryRunAsRoot(coretimeClient, removeRenewalTx)
+  assert(unknownResult.isOk, 'dry run API call should succeed')
+
+  const unknownExecution = unknownResult.asOk.executionResult
+  assert(unknownExecution.isErr, '`remove_potential_renewal` with no entry should fail')
+  const unknownError = unknownExecution.asErr.error
+  assert(unknownError.isModule)
+  expect(api.errors.broker.UnknownRenewal.is(unknownError.asModule)).toBe(true)
 }
 
 /**
@@ -1393,13 +1518,11 @@ export function baseBrokerE2ETests<
             kind: 'test',
             label: 'remove an assignment',
             testFn: async () => await removeAssignmentTest(relayClient, coretimeClient),
-            flags: notImplemented,
           },
           {
             kind: 'test',
             label: 'remove a potential renewal',
             testFn: async () => await removePotentialRenewalTest(relayClient, coretimeClient),
-            flags: notImplemented,
           },
           {
             kind: 'test',
