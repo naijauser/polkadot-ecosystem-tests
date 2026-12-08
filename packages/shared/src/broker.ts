@@ -493,16 +493,159 @@ async function forceReserveTest(relayClient: Client<any, any>, coretimeClient: C
 /**
  * Test `set_lease`, `swap_leases` and `remove_lease`.
  *
- * 1. dispatch `set_lease` for two tasks as `Root`, and check `Leased { task, until }` for each
- * 2. dispatch `swap_leases` for the two tasks as `Root`, and check that their entries in `Leases` swapped
- *    (`swap_leases` emits no event)
- * 3. dispatch `remove_lease` for one task as `Root`, and check `LeaseRemoved { task }`
- * 4. dry-run `set_lease` as `Root` with `until` at or before the current timeslice, and check `AlreadyExpired`
- * 5. dry-run `remove_lease` as `Root` for a task with no lease, and check `LeaseNotFound`
- * 6. fill `Leases` to `MaxLeasedCores`, dry-run `set_lease` as `Root`, and check `TooManyLeases`
+ * 1. dispatch `set_lease` for two tasks with different `until` timeslices as `Root`, and check
+ *    `Leased { task, until }` for each
+ * 2. check that `Leases` grew by two, with both leases last
+ * 3. dispatch `swap_leases` for the two tasks as `Root`, and check that the tasks swapped their `until`
+ *    timeslices in `Leases` (`swap_leases` emits no event)
+ * 4. dispatch `remove_lease` for the first task as `Root`, and check `LeaseRemoved { task }`
+ * 5. check that `Leases` lost the first task's lease, and kept the second's
+ * 6. dry-run `set_lease` as `Root` with an `until` before the current timeslice, and check `AlreadyExpired`
+ * 7. dry-run `remove_lease` as `Root` for the removed task, and check `LeaseNotFound`
+ * 8. fill `Leases` to `MaxLeasedCores`, dry-run `set_lease` as `Root`, and check `TooManyLeases`
  */
-async function leasesTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
-  throw new Error('not implemented')
+async function leasesTest(relayClient: Client<any, any>, coretimeClient: Client<any, any>) {
+  const api = coretimeClient.api
+
+  // Leases are not checked against registered parachains, so any task IDs work. Distinct IDs keep the new
+  // leases apart from the existing ones.
+  const taskA = 9998
+  const taskB = 9999
+
+  // `set_lease` requires `until` to be after the current timeslice. The last committed timeslice is at or
+  // ahead of the current one, so offsets from it are in the future. The two `until` values differ, so a
+  // swap of the tasks can be seen in `Leases`.
+  const status = (await api.query.broker.status()).unwrap()
+  const untilA = status.lastCommittedTimeslice.toNumber() + 1000
+  const untilB = status.lastCommittedTimeslice.toNumber() + 2000
+
+  const leasesBefore = await api.query.broker.leases()
+  const leaseCountBefore = leasesBefore.length
+  const maxLeasedCores = api.consts.broker.maxLeasedCores.toNumber()
+  assert(leaseCountBefore + 2 <= maxLeasedCores, '`Leases` should have room for two more leases')
+
+  /// 1. dispatch `set_lease` for two tasks with different `until` timeslices as `Root`, and check
+  ///    `Leased { task, until }` for each
+
+  // Both calls go in one `batch_all`, so one XCM round trip sets both leases.
+  const setLeasesTx = api.tx.utility.batchAll([
+    api.tx.broker.setLease(taskA, untilA),
+    api.tx.broker.setLease(taskB, untilB),
+  ])
+  await sendXcmFromRelayToCoretime(relayClient, coretimeClient, setLeasesTx.method.toHex())
+
+  await relayClient.dev.newBlock()
+  await coretimeClient.dev.newBlock()
+
+  // The `until` timeslices are derived from live state.
+  await checkSystemEvents(coretimeClient, 'broker')
+    .redact({ redactKeys: /until/ })
+    .toMatchSnapshot('events after set lease via XCM')
+
+  let events = await api.query.system.events()
+  const leasedEvents = events.filter(({ event }) => event.section === 'broker' && event.method === 'Leased')
+  expect(leasedEvents.length, '`set_lease` should emit one `Leased` per call').toBe(2)
+
+  const leasedA = leasedEvents[0].event
+  assert(api.events.broker.Leased.is(leasedA))
+  expect(leasedA.data.task.toNumber()).toBe(taskA)
+  expect(leasedA.data.until.toNumber()).toBe(untilA)
+
+  const leasedB = leasedEvents[1].event
+  assert(api.events.broker.Leased.is(leasedB))
+  expect(leasedB.data.task.toNumber()).toBe(taskB)
+  expect(leasedB.data.until.toNumber()).toBe(untilB)
+
+  /// 2. check that `Leases` grew by two, with both leases last
+
+  const leasesAfterSet = await api.query.broker.leases()
+  expect(leasesAfterSet.length).toBe(leaseCountBefore + 2)
+  expect(leasesAfterSet[leaseCountBefore].toJSON()).toEqual({ until: untilA, task: taskA })
+  expect(leasesAfterSet[leaseCountBefore + 1].toJSON()).toEqual({ until: untilB, task: taskB })
+
+  /// 3. dispatch `swap_leases` for the two tasks as `Root`, and check that the tasks swapped their `until`
+  ///    timeslices in `Leases` (`swap_leases` emits no event)
+
+  const swapLeasesTx = api.tx.broker.swapLeases(taskA, taskB)
+  await sendXcmFromRelayToCoretime(relayClient, coretimeClient, swapLeasesTx.method.toHex())
+
+  await relayClient.dev.newBlock()
+  await coretimeClient.dev.newBlock()
+
+  // `swap_leases` changes the task of each entry in place, so the entries keep their positions and `until`.
+  const leasesAfterSwap = await api.query.broker.leases()
+  expect(leasesAfterSwap.length).toBe(leaseCountBefore + 2)
+  expect(leasesAfterSwap[leaseCountBefore].toJSON()).toEqual({ until: untilA, task: taskB })
+  expect(leasesAfterSwap[leaseCountBefore + 1].toJSON()).toEqual({ until: untilB, task: taskA })
+
+  /// 4. dispatch `remove_lease` for the first task as `Root`, and check `LeaseRemoved { task }`
+
+  const removeLeaseTx = api.tx.broker.removeLease(taskA)
+  await sendXcmFromRelayToCoretime(relayClient, coretimeClient, removeLeaseTx.method.toHex())
+
+  await relayClient.dev.newBlock()
+  await coretimeClient.dev.newBlock()
+
+  await checkSystemEvents(coretimeClient, 'broker').toMatchSnapshot('events after remove lease via XCM')
+
+  events = await api.query.system.events()
+  const leaseRemovedEvents = events.filter(({ event }) => event.section === 'broker' && event.method === 'LeaseRemoved')
+  expect(leaseRemovedEvents.length, '`remove_lease` should emit one `LeaseRemoved`').toBe(1)
+  const leaseRemoved = leaseRemovedEvents[0].event
+  assert(api.events.broker.LeaseRemoved.is(leaseRemoved))
+  expect(leaseRemoved.data.task.toNumber()).toBe(taskA)
+
+  /// 5. check that `Leases` lost the first task's lease, and kept the second's
+
+  // After the swap, task A held the lease ending at `untilB`, which is the one removed.
+  const leasesAfterRemove = await api.query.broker.leases()
+  expect(leasesAfterRemove.length).toBe(leaseCountBefore + 1)
+  expect(leasesAfterRemove.some((lease) => lease.task.toNumber() === taskA)).toBe(false)
+  expect(leasesAfterRemove[leaseCountBefore].toJSON()).toEqual({ until: untilA, task: taskB })
+
+  /// 6. dry-run `set_lease` as `Root` with an `until` before the current timeslice, and check `AlreadyExpired`
+
+  // Timeslice 0 is long past.
+  const expiredResult = await dryRunAsRoot(coretimeClient, api.tx.broker.setLease(taskA, 0))
+  assert(expiredResult.isOk, 'dry run API call should succeed')
+
+  const expiredExecution = expiredResult.asOk.executionResult
+  assert(expiredExecution.isErr, '`set_lease` with a past `until` should fail')
+  const expiredError = expiredExecution.asErr.error
+  assert(expiredError.isModule)
+  expect(api.errors.broker.AlreadyExpired.is(expiredError.asModule)).toBe(true)
+
+  /// 7. dry-run `remove_lease` as `Root` for the removed task, and check `LeaseNotFound`
+
+  const notFoundResult = await dryRunAsRoot(coretimeClient, removeLeaseTx)
+  assert(notFoundResult.isOk, 'dry run API call should succeed')
+
+  const notFoundExecution = notFoundResult.asOk.executionResult
+  assert(notFoundExecution.isErr, '`remove_lease` for a task with no lease should fail')
+  const notFoundError = notFoundExecution.asErr.error
+  assert(notFoundError.isModule)
+  expect(api.errors.broker.LeaseNotFound.is(notFoundError.asModule)).toBe(true)
+
+  /// 8. fill `Leases` to `MaxLeasedCores`, dry-run `set_lease` as `Root`, and check `TooManyLeases`
+
+  // Reaching the limit through `set_lease` would take many XCM round trips, so the list is written directly.
+  await coretimeClient.dev.setStorage({
+    Broker: {
+      Leases: Array.from({ length: maxLeasedCores }, () => ({ until: untilB, task: taskB })),
+    },
+  })
+
+  const fullLeases = await api.query.broker.leases()
+  expect(fullLeases.length).toBe(maxLeasedCores)
+
+  const tooManyResult = await dryRunAsRoot(coretimeClient, api.tx.broker.setLease(taskA, untilA))
+  assert(tooManyResult.isOk, 'dry run API call should succeed')
+
+  const tooManyExecution = tooManyResult.asOk.executionResult
+  assert(tooManyExecution.isErr, '`set_lease` with a full lease list should fail')
+  const tooManyError = tooManyExecution.asErr.error
+  assert(tooManyError.isModule)
+  expect(api.errors.broker.TooManyLeases.is(tooManyError.asModule)).toBe(true)
 }
 
 /**
@@ -930,7 +1073,6 @@ export function baseBrokerE2ETests<
             kind: 'test',
             label: 'set, swap and remove leases',
             testFn: async () => await leasesTest(relayClient, coretimeClient),
-            flags: notImplemented,
           },
           {
             kind: 'test',
