@@ -186,6 +186,39 @@ exports[`Polkadot Coretime Broker > admin calls > reserve and unreserve a worklo
 ]
 `;
 
+exports[`Polkadot Coretime Broker > admin calls > set, swap and remove leases > events after remove lease via XCM 1`] = `
+[
+  {
+    "data": {
+      "task": "(rounded 10000)",
+    },
+    "method": "LeaseRemoved",
+    "section": "broker",
+  },
+]
+`;
+
+exports[`Polkadot Coretime Broker > admin calls > set, swap and remove leases > events after set lease via XCM 1`] = `
+[
+  {
+    "data": {
+      "task": "(rounded 10000)",
+      "until": "(redacted)",
+    },
+    "method": "Leased",
+    "section": "broker",
+  },
+  {
+    "data": {
+      "task": "(rounded 10000)",
+      "until": "(redacted)",
+    },
+    "method": "Leased",
+    "section": "broker",
+  },
+]
+`;
+
 exports[`Polkadot Coretime Broker > call filter > filtered broker calls fail with CallFiltered > events of filtered broker calls 1`] = `
 [
   {
