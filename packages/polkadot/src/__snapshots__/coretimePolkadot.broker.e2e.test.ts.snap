@@ -126,6 +126,46 @@ exports[`Polkadot Coretime Broker > admin calls > configure via XCM from the rel
 ]
 `;
 
+exports[`Polkadot Coretime Broker > admin calls > reserve and unreserve a workload > events after reserve via XCM 1`] = `
+[
+  {
+    "data": {
+      "index": "(redacted)",
+      "workload": [
+        {
+          "assignment": {
+            "Task": "(rounded 10000)",
+          },
+          "mask": "0xffffffffffffffffffff",
+        },
+      ],
+    },
+    "method": "ReservationMade",
+    "section": "broker",
+  },
+]
+`;
+
+exports[`Polkadot Coretime Broker > admin calls > reserve and unreserve a workload > events after unreserve via XCM 1`] = `
+[
+  {
+    "data": {
+      "index": "(redacted)",
+      "workload": [
+        {
+          "assignment": {
+            "Task": "(rounded 10000)",
+          },
+          "mask": "0xffffffffffffffffffff",
+        },
+      ],
+    },
+    "method": "ReservationCancelled",
+    "section": "broker",
+  },
+]
+`;
+
 exports[`Polkadot Coretime Broker > call filter > filtered broker calls fail with CallFiltered > events of filtered broker calls 1`] = `
 [
   {
