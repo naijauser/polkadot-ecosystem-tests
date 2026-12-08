@@ -146,6 +146,46 @@ exports[`Kusama Coretime Broker > admin calls > force-reserve a workload > event
 ]
 `;
 
+exports[`Kusama Coretime Broker > admin calls > notify revenue > events after repeated revenue is processed 1`] = `
+[
+  {
+    "data": {
+      "revenue": 10000000000,
+      "when": 1000,
+    },
+    "method": "HistoryIgnored",
+    "section": "broker",
+  },
+]
+`;
+
+exports[`Kusama Coretime Broker > admin calls > notify revenue > events after revenue is processed 1`] = `
+[
+  {
+    "data": {
+      "privatePayout": 5000000000,
+      "systemPayout": 5000000000,
+      "when": 1000,
+    },
+    "method": "ClaimsReady",
+    "section": "broker",
+  },
+]
+`;
+
+exports[`Kusama Coretime Broker > admin calls > notify revenue > events after revenue with no history is processed 1`] = `
+[
+  {
+    "data": {
+      "revenue": 10000000000,
+      "when": "(rounded 1000)",
+    },
+    "method": "HistoryDropped",
+    "section": "broker",
+  },
+]
+`;
+
 exports[`Kusama Coretime Broker > admin calls > reserve and unreserve a workload > events after reserve via XCM 1`] = `
 [
   {
