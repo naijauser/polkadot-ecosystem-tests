@@ -219,6 +219,40 @@ exports[`Kusama Coretime Broker > admin calls > set, swap and remove leases > ev
 ]
 `;
 
+exports[`Kusama Coretime Broker > admin calls > start sales > events after start sales via XCM 1`] = `
+[
+  {
+    "data": {
+      "coreCount": 13,
+    },
+    "method": "CoreCountRequested",
+    "section": "broker",
+  },
+  {
+    "data": {
+      "coreCount": 13,
+      "price": 1000000000000,
+    },
+    "method": "SalesStarted",
+    "section": "broker",
+  },
+  {
+    "data": {
+      "coresOffered": 5,
+      "endPrice": 1000000000000,
+      "idealCoresSold": 2,
+      "leadinLength": "(rounded 100000)",
+      "regionBegin": "(redacted)",
+      "regionEnd": "(redacted)",
+      "saleStart": "(redacted)",
+      "startPrice": 100000000000000,
+    },
+    "method": "SaleInitialized",
+    "section": "broker",
+  },
+]
+`;
+
 exports[`Kusama Coretime Broker > call filter > filtered broker calls fail with CallFiltered > events of filtered broker calls 1`] = `
 [
   {

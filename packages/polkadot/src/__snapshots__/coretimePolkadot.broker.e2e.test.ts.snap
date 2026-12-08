@@ -219,6 +219,40 @@ exports[`Polkadot Coretime Broker > admin calls > set, swap and remove leases > 
 ]
 `;
 
+exports[`Polkadot Coretime Broker > admin calls > start sales > events after start sales via XCM 1`] = `
+[
+  {
+    "data": {
+      "coreCount": 16,
+    },
+    "method": "CoreCountRequested",
+    "section": "broker",
+  },
+  {
+    "data": {
+      "coreCount": 16,
+      "price": 1000000000000,
+    },
+    "method": "SalesStarted",
+    "section": "broker",
+  },
+  {
+    "data": {
+      "coresOffered": 5,
+      "endPrice": 1000000000000,
+      "idealCoresSold": 5,
+      "leadinLength": "(rounded 200000)",
+      "regionBegin": "(redacted)",
+      "regionEnd": "(redacted)",
+      "saleStart": "(redacted)",
+      "startPrice": 100000000000000,
+    },
+    "method": "SaleInitialized",
+    "section": "broker",
+  },
+]
+`;
+
 exports[`Polkadot Coretime Broker > call filter > filtered broker calls fail with CallFiltered > events of filtered broker calls 1`] = `
 [
   {
