@@ -186,6 +186,35 @@ exports[`Kusama Coretime Broker > admin calls > notify revenue > events after re
 ]
 `;
 
+exports[`Kusama Coretime Broker > admin calls > remove a potential renewal > events after remove potential renewal via XCM 1`] = `
+[
+  {
+    "data": {
+      "core": "(rounded 1000)",
+      "timeslice": 1000000,
+    },
+    "method": "PotentialRenewalRemoved",
+    "section": "broker",
+  },
+]
+`;
+
+exports[`Kusama Coretime Broker > admin calls > remove an assignment > events after remove assignment via XCM 1`] = `
+[
+  {
+    "data": {
+      "regionId": {
+        "begin": 1000000,
+        "core": "(rounded 1000)",
+        "mask": "0xffffffffffffffffffff",
+      },
+    },
+    "method": "AssignmentRemoved",
+    "section": "broker",
+  },
+]
+`;
+
 exports[`Kusama Coretime Broker > admin calls > reserve and unreserve a workload > events after reserve via XCM 1`] = `
 [
   {
