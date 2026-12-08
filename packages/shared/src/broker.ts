@@ -239,14 +239,120 @@ async function adminCallsRejectSignedOriginTest(coretimeClient: Client<any, any>
 /**
  * Test `reserve` and `unreserve`.
  *
- * 1. dispatch `reserve` with a pool workload as `Root`, and check `ReservationMade { index, workload }`
+ * 1. dispatch `reserve` with a whole-core workload for a task as `Root`, and check
+ *    `ReservationMade { index, workload }`
  * 2. check that `Reservations` grew by one, with the workload last
  * 3. dispatch `unreserve` for that index as `Root`, and check `ReservationCancelled { index, workload }`
- * 4. dry-run `unreserve` as `Root` with an index past the end, and check `UnknownReservation`
- * 5. fill `Reservations` to `MaxReservedCores`, dry-run `reserve` as `Root`, and check `TooManyReservations`
+ * 4. check that `Reservations` is back to its original contents
+ * 5. dry-run `unreserve` as `Root` with an index past the end, and check `UnknownReservation`
+ * 6. fill `Reservations` to `MaxReservedCores`, dry-run `reserve` as `Root`, and check `TooManyReservations`
  */
-async function reserveUnreserveTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
-  throw new Error('not implemented')
+async function reserveUnreserveTest(relayClient: Client<any, any>, coretimeClient: Client<any, any>) {
+  const api = coretimeClient.api
+
+  // Reservations are not checked against registered parachains, so any task ID works. This one is
+  // distinct from the tasks the live chains reserve cores for, so the new entry cannot be mistaken
+  // for an existing one.
+  const task = 9999
+  const workload = [{ mask: FULL_CORE_MASK, assignment: { Task: task } }]
+  const workloadJson = [{ mask: FULL_CORE_MASK, assignment: { task } }]
+
+  const reservationsBefore = await api.query.broker.reservations()
+  const reservationCountBefore = reservationsBefore.length
+
+  /// 1. dispatch `reserve` with a whole-core workload for a task as `Root`, and check
+  ///    `ReservationMade { index, workload }`
+
+  const reserveTx = api.tx.broker.reserve(workload)
+  await sendXcmFromRelayToCoretime(relayClient, coretimeClient, reserveTx.method.toHex())
+
+  await relayClient.dev.newBlock()
+  await coretimeClient.dev.newBlock()
+
+  // The new reservation's index equals the number of reservations already on chain, which changes
+  // with live state.
+  await checkSystemEvents(coretimeClient, 'broker')
+    .redact({ redactKeys: /index/ })
+    .toMatchSnapshot('events after reserve via XCM')
+
+  let events = await api.query.system.events()
+  const reservationMadeEvents = events.filter(
+    ({ event }) => event.section === 'broker' && event.method === 'ReservationMade',
+  )
+  expect(reservationMadeEvents.length, '`reserve` should emit one `ReservationMade`').toBe(1)
+  const reservationMade = reservationMadeEvents[0].event
+  assert(api.events.broker.ReservationMade.is(reservationMade))
+  // A new reservation is appended, so its index is the previous number of reservations.
+  expect(reservationMade.data.index.toNumber()).toBe(reservationCountBefore)
+  expect(reservationMade.data.workload.toJSON()).toEqual(workloadJson)
+
+  /// 2. check that `Reservations` grew by one, with the workload last
+
+  const reservationsAfterReserve = await api.query.broker.reservations()
+  expect(reservationsAfterReserve.length).toBe(reservationCountBefore + 1)
+  expect(reservationsAfterReserve[reservationCountBefore].toJSON()).toEqual(workloadJson)
+
+  /// 3. dispatch `unreserve` for that index as `Root`, and check `ReservationCancelled { index, workload }`
+
+  const unreserveTx = api.tx.broker.unreserve(reservationCountBefore)
+  await sendXcmFromRelayToCoretime(relayClient, coretimeClient, unreserveTx.method.toHex())
+
+  await relayClient.dev.newBlock()
+  await coretimeClient.dev.newBlock()
+
+  await checkSystemEvents(coretimeClient, 'broker')
+    .redact({ redactKeys: /index/ })
+    .toMatchSnapshot('events after unreserve via XCM')
+
+  events = await api.query.system.events()
+  const reservationCancelledEvents = events.filter(
+    ({ event }) => event.section === 'broker' && event.method === 'ReservationCancelled',
+  )
+  expect(reservationCancelledEvents.length, '`unreserve` should emit one `ReservationCancelled`').toBe(1)
+  const reservationCancelled = reservationCancelledEvents[0].event
+  assert(api.events.broker.ReservationCancelled.is(reservationCancelled))
+  expect(reservationCancelled.data.index.toNumber()).toBe(reservationCountBefore)
+  expect(reservationCancelled.data.workload.toJSON()).toEqual(workloadJson)
+
+  /// 4. check that `Reservations` is back to its original contents
+
+  const reservationsAfterUnreserve = await api.query.broker.reservations()
+  expect(reservationsAfterUnreserve.toJSON()).toEqual(reservationsBefore.toJSON())
+
+  /// 5. dry-run `unreserve` as `Root` with an index past the end, and check `UnknownReservation`
+
+  // After step 3, the highest valid index is `reservationCountBefore - 1`.
+  const unknownUnreserveResult = await dryRunAsRoot(coretimeClient, api.tx.broker.unreserve(reservationCountBefore))
+  assert(unknownUnreserveResult.isOk, 'dry run API call should succeed')
+
+  const unknownUnreserveExecution = unknownUnreserveResult.asOk.executionResult
+  assert(unknownUnreserveExecution.isErr, '`unreserve` with an index past the end should fail')
+  const unknownUnreserveError = unknownUnreserveExecution.asErr.error
+  assert(unknownUnreserveError.isModule)
+  expect(api.errors.broker.UnknownReservation.is(unknownUnreserveError.asModule)).toBe(true)
+
+  /// 6. fill `Reservations` to `MaxReservedCores`, dry-run `reserve` as `Root`, and check `TooManyReservations`
+
+  // Reaching the limit through `reserve` would take one XCM round trip per reservation, so the list is
+  // written directly.
+  const maxReservedCores = api.consts.broker.maxReservedCores.toNumber()
+  await coretimeClient.dev.setStorage({
+    Broker: {
+      Reservations: Array.from({ length: maxReservedCores }, () => workload),
+    },
+  })
+
+  const fullReservations = await api.query.broker.reservations()
+  expect(fullReservations.length).toBe(maxReservedCores)
+
+  const tooManyResult = await dryRunAsRoot(coretimeClient, reserveTx)
+  assert(tooManyResult.isOk, 'dry run API call should succeed')
+
+  const tooManyExecution = tooManyResult.asOk.executionResult
+  assert(tooManyExecution.isErr, '`reserve` with a full reservation list should fail')
+  const tooManyError = tooManyExecution.asErr.error
+  assert(tooManyError.isModule)
+  expect(api.errors.broker.TooManyReservations.is(tooManyError.asModule)).toBe(true)
 }
 
 /**
@@ -692,7 +798,6 @@ export function baseBrokerE2ETests<
             kind: 'test',
             label: 'reserve and unreserve a workload',
             testFn: async () => await reserveUnreserveTest(relayClient, coretimeClient),
-            flags: notImplemented,
           },
           {
             kind: 'test',
