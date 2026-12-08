@@ -23,8 +23,12 @@ import { type Chain, captureSnapshot, createNetworks, testAccounts } from '@e2e-
 import type { Client, RootTestTree } from '@e2e-test/shared'
 
 import type { SubmittableExtrinsic } from '@polkadot/api/types'
-import type { Result } from '@polkadot/types'
-import type { XcmRuntimeApisDryRunCallDryRunEffects, XcmRuntimeApisDryRunError } from '@polkadot/types/lookup'
+import type { Result, Vec } from '@polkadot/types'
+import type {
+  PalletBrokerScheduleItem,
+  XcmRuntimeApisDryRunCallDryRunEffects,
+  XcmRuntimeApisDryRunError,
+} from '@polkadot/types/lookup'
 import type { HexString } from '@polkadot/util/types'
 
 import { assert, expect } from 'vitest'
@@ -358,14 +362,132 @@ async function reserveUnreserveTest(relayClient: Client<any, any>, coretimeClien
 /**
  * Test `force_reserve`.
  *
- * 1. dispatch `force_reserve` with a workload and core as `Root`, and check `ReservationMade`
- * 2. check that `ForceReservations` contains the workload
- * 3. check that `Workplan` holds the workload at the next timeslice for that core, if it precedes the sale's
- *    region start
- * 4. remove `SaleInfo` from storage, dry-run `force_reserve` as `Root`, and check `NoSales`
+ * 1. dispatch `force_reserve` with a whole-core workload for a task and a core as `Root`, and check
+ *    `ReservationMade { index, workload }`
+ * 2. check that `Reservations` and `ForceReservations` each grew by one, with the workload last
+ * 3. check that `Workplan` holds the workload for that core at the timeslice after the last committed one
+ * 4. fill `ForceReservations` to `MaxReservedCores`, dry-run `force_reserve` as `Root`, and check
+ *    `TooManyReservations`
+ * 5. remove `SaleInfo` from storage, dry-run `force_reserve` as `Root`, and check `NoSales`
  */
-async function forceReserveTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
-  throw new Error('not implemented')
+async function forceReserveTest(relayClient: Client<any, any>, coretimeClient: Client<any, any>) {
+  const api = coretimeClient.api
+
+  // As with `reserve`, the task is not checked against registered parachains. A distinct ID keeps the new
+  // entries apart from the existing ones.
+  const task = 9999
+  const workload = [{ mask: FULL_CORE_MASK, assignment: { Task: task } }]
+  const workloadJson = [{ mask: FULL_CORE_MASK, assignment: { task } }]
+
+  const statusBefore = (await api.query.broker.status()).unwrap()
+  const saleInfo = (await api.query.broker.saleInfo()).unwrap()
+  // `force_reserve` leaves it to the caller to add the core, so the index one past the current core count
+  // is used: it carries no live assignment that the new `Workplan` entry would overwrite.
+  const core = statusBefore.coreCount.toNumber()
+  // `force_reserve` only writes to `Workplan` when the next timeslice to commit is before the start of the
+  // sale's region. This holds except in the last timeslice before a sale rotates.
+  const nextTimeslice = statusBefore.lastCommittedTimeslice.toNumber() + 1
+  assert(nextTimeslice < saleInfo.regionBegin.toNumber(), 'next timeslice should precede the sale region start')
+
+  const reservationsBefore = await api.query.broker.reservations()
+  const reservationCountBefore = reservationsBefore.length
+  // The bundled PJS type augmentation predates `ForceReservations`, so its type is given here.
+  const forceReservationsBefore = (await api.query.broker.forceReservations()) as Vec<Vec<PalletBrokerScheduleItem>>
+  const forceReservationCountBefore = forceReservationsBefore.length
+
+  /// 1. dispatch `force_reserve` with a whole-core workload for a task and a core as `Root`, and check
+  ///    `ReservationMade { index, workload }`
+
+  const forceReserveTx = api.tx.broker.forceReserve(workload, core)
+  await sendXcmFromRelayToCoretime(relayClient, coretimeClient, forceReserveTx.method.toHex())
+
+  await relayClient.dev.newBlock()
+  await coretimeClient.dev.newBlock()
+
+  // The new reservation's index equals the number of reservations already on chain, which changes
+  // with live state.
+  await checkSystemEvents(coretimeClient, 'broker')
+    .redact({ redactKeys: /index/ })
+    .toMatchSnapshot('events after force reserve via XCM')
+
+  const events = await api.query.system.events()
+  const reservationMadeEvents = events.filter(
+    ({ event }) => event.section === 'broker' && event.method === 'ReservationMade',
+  )
+  expect(reservationMadeEvents.length, '`force_reserve` should emit one `ReservationMade`').toBe(1)
+  const reservationMade = reservationMadeEvents[0].event
+  assert(api.events.broker.ReservationMade.is(reservationMade))
+  expect(reservationMade.data.index.toNumber()).toBe(reservationCountBefore)
+  expect(reservationMade.data.workload.toJSON()).toEqual(workloadJson)
+
+  /// 2. check that `Reservations` and `ForceReservations` each grew by one, with the workload last
+
+  const reservationsAfter = await api.query.broker.reservations()
+  expect(reservationsAfter.length).toBe(reservationCountBefore + 1)
+  expect(reservationsAfter[reservationCountBefore].toJSON()).toEqual(workloadJson)
+
+  const forceReservationsAfter = (await api.query.broker.forceReservations()) as Vec<Vec<PalletBrokerScheduleItem>>
+  expect(forceReservationsAfter.length).toBe(forceReservationCountBefore + 1)
+  expect(forceReservationsAfter[forceReservationCountBefore].toJSON()).toEqual(workloadJson)
+
+  /// 3. check that `Workplan` holds the workload for that core at the timeslice after the last committed one
+
+  // The message queue runs before the broker's tick in a block, so the call read the `Status` from before
+  // the block. If the tick then committed `nextTimeslice`, it would have moved the entry from `Workplan` to
+  // `Workload`, so the committed timeslice is checked first.
+  const statusAfter = (await api.query.broker.status()).unwrap()
+  expect(
+    statusAfter.lastCommittedTimeslice.toNumber(),
+    'no timeslice should be committed in the block that ran `force_reserve`',
+  ).toBe(nextTimeslice - 1)
+
+  const workplan = await api.query.broker.workplan([nextTimeslice, core])
+  assert(workplan.isSome, '`Workplan` should hold an entry for the core at the next timeslice')
+  expect(workplan.unwrap().toJSON()).toEqual(workloadJson)
+
+  /// 4. fill `ForceReservations` to `MaxReservedCores`, dry-run `force_reserve` as `Root`, and check
+  ///    `TooManyReservations`
+
+  // `Reservations` still has room, so the error comes from the push to `ForceReservations`, which shares
+  // the `MaxReservedCores` bound. The call is transactional, so the reservation made before the push is
+  // rolled back.
+  const maxReservedCores = api.consts.broker.maxReservedCores.toNumber()
+  await coretimeClient.dev.setStorage({
+    Broker: {
+      ForceReservations: Array.from({ length: maxReservedCores }, () => workload),
+    },
+  })
+
+  const fullForceReservations = (await api.query.broker.forceReservations()) as Vec<Vec<PalletBrokerScheduleItem>>
+  expect(fullForceReservations.length).toBe(maxReservedCores)
+  expect((await api.query.broker.reservations()).length).toBeLessThan(maxReservedCores)
+
+  const tooManyResult = await dryRunAsRoot(coretimeClient, forceReserveTx)
+  assert(tooManyResult.isOk, 'dry run API call should succeed')
+
+  const tooManyExecution = tooManyResult.asOk.executionResult
+  assert(tooManyExecution.isErr, '`force_reserve` with a full force reservation list should fail')
+  const tooManyError = tooManyExecution.asErr.error
+  assert(tooManyError.isModule)
+  expect(api.errors.broker.TooManyReservations.is(tooManyError.asModule)).toBe(true)
+
+  /// 5. remove `SaleInfo` from storage, dry-run `force_reserve` as `Root`, and check `NoSales`
+
+  await coretimeClient.dev.setStorage({
+    Broker: {
+      SaleInfo: null,
+    },
+  })
+  expect((await api.query.broker.saleInfo()).isNone).toBe(true)
+
+  const noSalesResult = await dryRunAsRoot(coretimeClient, forceReserveTx)
+  assert(noSalesResult.isOk, 'dry run API call should succeed')
+
+  const noSalesExecution = noSalesResult.asOk.executionResult
+  assert(noSalesExecution.isErr, '`force_reserve` before sales start should fail')
+  const noSalesError = noSalesExecution.asErr.error
+  assert(noSalesError.isModule)
+  expect(api.errors.broker.NoSales.is(noSalesError.asModule)).toBe(true)
 }
 
 /**
@@ -803,7 +925,6 @@ export function baseBrokerE2ETests<
             kind: 'test',
             label: 'force-reserve a workload',
             testFn: async () => await forceReserveTest(relayClient, coretimeClient),
-            flags: notImplemented,
           },
           {
             kind: 'test',
