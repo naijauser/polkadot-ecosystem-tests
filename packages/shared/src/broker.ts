@@ -29,7 +29,9 @@ import type {
   XcmRuntimeApisDryRunCallDryRunEffects,
   XcmRuntimeApisDryRunError,
 } from '@polkadot/types/lookup'
+import { stringToU8a, u8aConcat } from '@polkadot/util'
 import type { HexString } from '@polkadot/util/types'
+import { encodeAddress } from '@polkadot/util-crypto'
 
 import { assert, expect } from 'vitest'
 
@@ -428,9 +430,9 @@ async function forceReserveTest(relayClient: Client<any, any>, coretimeClient: C
 
   /// 3. check that `Workplan` holds the workload for that core at the timeslice after the last committed one
 
-  // Downward messages are enqueued by the parachain inherent and processed in `on_idle`, after the broker's
-  // tick in `on_initialize`. So the call saw the `Status` left by that block's tick, which is also the
-  // `Status` after the block.
+  // The broker's tick runs in its `on_initialize`. The relay's message only enters the message queue with
+  // the parachain inherent, after `on_initialize`, and the message queue runs it in its own `on_idle`. So
+  // the call saw the `Status` left by that block's tick, which is also the `Status` after the block.
   const statusAfter = (await api.query.broker.status()).unwrap()
   const nextTimeslice = statusAfter.lastCommittedTimeslice.toNumber() + 1
   // `force_reserve` only writes to `Workplan` when the next timeslice to commit is before the start of the
@@ -770,26 +772,217 @@ async function startSalesTest(relayClient: Client<any, any>, coretimeClient: Cli
 /**
  * Test `notify_core_count`.
  *
- * 1. dispatch `notify_core_count` as `Root`, and check that `CoreCountInbox` holds the count (no event)
+ * 1. dispatch `notify_core_count` with a new count as `Root`, and check that `CoreCountInbox` holds the count,
+ *    with no `CoreCountChanged` yet and `Status.coreCount` unchanged
  * 2. build another coretime block, and check `CoreCountChanged { coreCount }`
  * 3. check that `Status.coreCount` equals the count and `CoreCountInbox` is empty
  */
-async function notifyCoreCountTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
-  throw new Error('not implemented')
+async function notifyCoreCountTest(relayClient: Client<any, any>, coretimeClient: Client<any, any>) {
+  const api = coretimeClient.api
+
+  // A fixed count keeps the snapshot stable. It is above the live core count of either network, so the
+  // change can be seen in `Status`.
+  const coreCount = 250
+  const coreCountBefore = (await api.query.broker.status()).unwrap().coreCount.toNumber()
+  assert(coreCountBefore !== coreCount, 'the new core count should differ from the live one')
+
+  /// 1. dispatch `notify_core_count` with a new count as `Root`, and check that `CoreCountInbox` holds the count,
+  ///    with no `CoreCountChanged` yet and `Status.coreCount` unchanged
+
+  const notifyCoreCountTx = api.tx.broker.notifyCoreCount(coreCount)
+  await sendXcmFromRelayToCoretime(relayClient, coretimeClient, notifyCoreCountTx.method.toHex())
+
+  await relayClient.dev.newBlock()
+  await coretimeClient.dev.newBlock()
+
+  // The call only stores the count, and the broker's tick, in its `on_initialize`, applies it. In this block
+  // the tick ran first: the relay's message only enters the message queue with the parachain inherent, after
+  // `on_initialize`, and the message queue runs it in its own `on_idle`.
+  const coreCountInbox = await api.query.broker.coreCountInbox()
+  assert(coreCountInbox.isSome, '`CoreCountInbox` should hold the notified count')
+  expect(coreCountInbox.unwrap().toNumber()).toBe(coreCount)
+
+  let events = await api.query.system.events()
+  const earlyCoreCountChangedEvents = events.filter(
+    ({ event }) => event.section === 'broker' && event.method === 'CoreCountChanged',
+  )
+  expect(earlyCoreCountChangedEvents.length, '`notify_core_count` itself should emit no event').toBe(0)
+  expect((await api.query.broker.status()).unwrap().coreCount.toNumber()).toBe(coreCountBefore)
+
+  /// 2. build another coretime block, and check `CoreCountChanged { coreCount }`
+
+  await coretimeClient.dev.newBlock()
+
+  await checkSystemEvents(coretimeClient, 'broker').toMatchSnapshot('events after core count is processed')
+
+  events = await api.query.system.events()
+  const coreCountChangedEvents = events.filter(
+    ({ event }) => event.section === 'broker' && event.method === 'CoreCountChanged',
+  )
+  expect(coreCountChangedEvents.length, 'the tick should emit one `CoreCountChanged`').toBe(1)
+  const coreCountChanged = coreCountChangedEvents[0].event
+  assert(api.events.broker.CoreCountChanged.is(coreCountChanged))
+  expect(coreCountChanged.data.coreCount.toNumber()).toBe(coreCount)
+
+  /// 3. check that `Status.coreCount` equals the count and `CoreCountInbox` is empty
+
+  const status = (await api.query.broker.status()).unwrap()
+  expect(status.coreCount.toNumber()).toBe(coreCount)
+  expect((await api.query.broker.coreCountInbox()).isNone).toBe(true)
 }
 
 /**
  * Test `notify_revenue`.
  *
- * 1. inject an `InstaPoolHistory` entry with private contributions at a committed timeslice, and fund the
- *    broker pallet account
+ * 1. inject an `InstaPoolHistory` entry with equal system and private contributions at a timeslice, and fund
+ *    the broker pallet account
  * 2. dispatch `notify_revenue` for that timeslice as `Root`, and check that `RevenueInbox` holds it (no event)
- * 3. build another coretime block, and check `ClaimsReady { when, systemPayout, privatePayout }`
- * 4. notify revenue again for the same timeslice, and check `HistoryIgnored { when, revenue }`
- * 5. notify revenue for a timeslice with no private contributions, and check `HistoryDropped { when, revenue }`
+ * 3. build another coretime block, and check `ClaimsReady { when, systemPayout, privatePayout }`, with the
+ *    revenue split by contribution
+ * 4. check that the history entry records the private payout, and that the system payout left the broker
+ *    pallet account
+ * 5. notify revenue again for the same timeslice, and check `HistoryIgnored { when, revenue }`
+ * 6. notify revenue for a timeslice with no history entry, and check `HistoryDropped { when, revenue }`
  */
-async function notifyRevenueTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
-  throw new Error('not implemented')
+async function notifyRevenueTest(relayClient: Client<any, any>, coretimeClient: Client<any, any>) {
+  const api = coretimeClient.api
+  const timeslicePeriod = api.consts.broker.timeslicePeriod.toNumber()
+
+  // Revenue is matched to history by timeslice only, so fixed past timeslices keep the snapshots stable. The
+  // relay reports revenue `until` a relay block, and the broker credits it to the timeslice before the one
+  // holding that block.
+  const when = 1000
+  const emptyWhen = 1001
+  const untilFor = (timeslice: number) => (timeslice + 1) * timeslicePeriod
+  const revenue = 10_000_000_000n
+
+  // Each contribution is one whole core, 80 core mask bits, so the revenue splits in half.
+  const contribution = 80
+  const expectedSystemPayout = revenue / 2n
+  const expectedPrivatePayout = revenue - expectedSystemPayout
+
+  // The broker pallet account is `modl` and the 8-byte pallet id, padded with zeros to 32 bytes.
+  const brokerSeed = u8aConcat(stringToU8a('modl'), api.consts.broker.palletId.toU8a())
+  const brokerAccount = encodeAddress(
+    u8aConcat(brokerSeed, new Uint8Array(32 - brokerSeed.length)),
+    coretimeClient.config.properties.addressEncoding,
+  )
+
+  /// 1. inject an `InstaPoolHistory` entry with equal system and private contributions at a timeslice, and fund
+  ///    the broker pallet account
+
+  // A history entry needs instantaneous pool contributions, which only many timeslices of pooled regions
+  // would produce, so it is written directly.
+  await coretimeClient.dev.setStorage({
+    Broker: {
+      InstaPoolHistory: [
+        [[when], { privateContributions: contribution, systemContributions: contribution, maybePayout: null }],
+      ],
+    },
+    System: {
+      account: [[[brokerAccount], { providers: 1, data: { free: (revenue * 100n).toString() } }]],
+    },
+  })
+  expect((await api.query.broker.instaPoolHistory(emptyWhen)).isNone).toBe(true)
+
+  const brokerFreeBefore = (await api.query.system.account(brokerAccount)).data.free.toBigInt()
+
+  /// 2. dispatch `notify_revenue` for that timeslice as `Root`, and check that `RevenueInbox` holds it (no event)
+
+  const revenueRecord = { until: untilFor(when), amount: revenue }
+  const notifyRevenueTx = api.tx.broker.notifyRevenue(revenueRecord)
+  await sendXcmFromRelayToCoretime(relayClient, coretimeClient, notifyRevenueTx.method.toHex())
+
+  await relayClient.dev.newBlock()
+  await coretimeClient.dev.newBlock()
+
+  // The call only stores the record, and the broker's tick, in its `on_initialize`, processes it. In this
+  // block the tick ran first: the relay's message only enters the message queue with the parachain inherent,
+  // after `on_initialize`, and the message queue runs it in its own `on_idle`.
+  const revenueInbox = await api.query.broker.revenueInbox()
+  assert(revenueInbox.isSome, '`RevenueInbox` should hold the notified revenue')
+  expect(revenueInbox.unwrap().until.toNumber()).toBe(revenueRecord.until)
+  expect(revenueInbox.unwrap().amount.toBigInt()).toBe(revenue)
+
+  let events = await api.query.system.events()
+  const earlyClaimsReadyEvents = events.filter(
+    ({ event }) => event.section === 'broker' && event.method === 'ClaimsReady',
+  )
+  expect(earlyClaimsReadyEvents.length, '`notify_revenue` itself should emit no event').toBe(0)
+
+  /// 3. build another coretime block, and check `ClaimsReady { when, systemPayout, privatePayout }`, with the
+  ///    revenue split by contribution
+
+  await coretimeClient.dev.newBlock()
+
+  await checkSystemEvents(coretimeClient, 'broker').toMatchSnapshot('events after revenue is processed')
+
+  events = await api.query.system.events()
+  const claimsReadyEvents = events.filter(({ event }) => event.section === 'broker' && event.method === 'ClaimsReady')
+  expect(claimsReadyEvents.length, 'the tick should emit one `ClaimsReady`').toBe(1)
+  const claimsReady = claimsReadyEvents[0].event
+  assert(api.events.broker.ClaimsReady.is(claimsReady))
+  expect(claimsReady.data.when.toNumber()).toBe(when)
+  expect(claimsReady.data.systemPayout.toBigInt()).toBe(expectedSystemPayout)
+  expect(claimsReady.data.privatePayout.toBigInt()).toBe(expectedPrivatePayout)
+
+  /// 4. check that the history entry records the private payout, and that the system payout left the broker
+  ///    pallet account
+
+  const history = await api.query.broker.instaPoolHistory(when)
+  assert(history.isSome, '`InstaPoolHistory` should keep the entry until private contributors claim it')
+  expect(history.unwrap().maybePayout.unwrap().toBigInt()).toBe(expectedPrivatePayout)
+  expect((await api.query.broker.revenueInbox()).isNone).toBe(true)
+
+  const brokerFreeAfter = (await api.query.system.account(brokerAccount)).data.free.toBigInt()
+  expect(brokerFreeBefore - brokerFreeAfter).toBe(expectedSystemPayout)
+
+  /// 5. notify revenue again for the same timeslice, and check `HistoryIgnored { when, revenue }`
+
+  await sendXcmFromRelayToCoretime(relayClient, coretimeClient, notifyRevenueTx.method.toHex())
+
+  await relayClient.dev.newBlock()
+  await coretimeClient.dev.newBlock()
+  await coretimeClient.dev.newBlock()
+
+  await checkSystemEvents(coretimeClient, 'broker').toMatchSnapshot('events after repeated revenue is processed')
+
+  events = await api.query.system.events()
+  const historyIgnoredEvents = events.filter(
+    ({ event }) => event.section === 'broker' && event.method === 'HistoryIgnored',
+  )
+  expect(historyIgnoredEvents.length, 'revenue for a timeslice with a payout should be ignored').toBe(1)
+  const historyIgnored = historyIgnoredEvents[0].event
+  assert(api.events.broker.HistoryIgnored.is(historyIgnored))
+  expect(historyIgnored.data.when.toNumber()).toBe(when)
+  expect(historyIgnored.data.revenue.toBigInt()).toBe(revenue)
+
+  // The recorded payout is left as it was.
+  const historyAfterIgnored = await api.query.broker.instaPoolHistory(when)
+  expect(historyAfterIgnored.unwrap().maybePayout.unwrap().toBigInt()).toBe(expectedPrivatePayout)
+
+  /// 6. notify revenue for a timeslice with no history entry, and check `HistoryDropped { when, revenue }`
+
+  const notifyEmptyRevenueTx = api.tx.broker.notifyRevenue({ until: untilFor(emptyWhen), amount: revenue })
+  await sendXcmFromRelayToCoretime(relayClient, coretimeClient, notifyEmptyRevenueTx.method.toHex())
+
+  await relayClient.dev.newBlock()
+  await coretimeClient.dev.newBlock()
+  await coretimeClient.dev.newBlock()
+
+  await checkSystemEvents(coretimeClient, 'broker').toMatchSnapshot('events after revenue with no history is processed')
+
+  events = await api.query.system.events()
+  const historyDroppedEvents = events.filter(
+    ({ event }) => event.section === 'broker' && event.method === 'HistoryDropped',
+  )
+  expect(historyDroppedEvents.length, 'revenue for a timeslice with no contributions should be dropped').toBe(1)
+  const historyDropped = historyDroppedEvents[0].event
+  assert(api.events.broker.HistoryDropped.is(historyDropped))
+  expect(historyDropped.data.when.toNumber()).toBe(emptyWhen)
+  // With no contributions, there is no system payout, so all of the revenue is dropped.
+  expect(historyDropped.data.revenue.toBigInt()).toBe(revenue)
+  expect((await api.query.broker.instaPoolHistory(emptyWhen)).isNone).toBe(true)
 }
 
 /**
@@ -1190,13 +1383,11 @@ export function baseBrokerE2ETests<
             kind: 'test',
             label: 'notify core count',
             testFn: async () => await notifyCoreCountTest(relayClient, coretimeClient),
-            flags: notImplemented,
           },
           {
             kind: 'test',
             label: 'notify revenue',
             testFn: async () => await notifyRevenueTest(relayClient, coretimeClient),
-            flags: notImplemented,
           },
           {
             kind: 'test',
