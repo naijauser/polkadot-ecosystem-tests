@@ -384,10 +384,6 @@ async function forceReserveTest(relayClient: Client<any, any>, coretimeClient: C
   // `force_reserve` leaves it to the caller to add the core, so the index one past the current core count
   // is used: it carries no live assignment that the new `Workplan` entry would overwrite.
   const core = statusBefore.coreCount.toNumber()
-  // `force_reserve` only writes to `Workplan` when the next timeslice to commit is before the start of the
-  // sale's region. This holds except in the last timeslice before a sale rotates.
-  const nextTimeslice = statusBefore.lastCommittedTimeslice.toNumber() + 1
-  assert(nextTimeslice < saleInfo.regionBegin.toNumber(), 'next timeslice should precede the sale region start')
 
   const reservationsBefore = await api.query.broker.reservations()
   const reservationCountBefore = reservationsBefore.length
@@ -432,14 +428,14 @@ async function forceReserveTest(relayClient: Client<any, any>, coretimeClient: C
 
   /// 3. check that `Workplan` holds the workload for that core at the timeslice after the last committed one
 
-  // The message queue runs before the broker's tick in a block, so the call read the `Status` from before
-  // the block. If the tick then committed `nextTimeslice`, it would have moved the entry from `Workplan` to
-  // `Workload`, so the committed timeslice is checked first.
+  // Downward messages are enqueued by the parachain inherent and processed in `on_idle`, after the broker's
+  // tick in `on_initialize`. So the call saw the `Status` left by that block's tick, which is also the
+  // `Status` after the block.
   const statusAfter = (await api.query.broker.status()).unwrap()
-  expect(
-    statusAfter.lastCommittedTimeslice.toNumber(),
-    'no timeslice should be committed in the block that ran `force_reserve`',
-  ).toBe(nextTimeslice - 1)
+  const nextTimeslice = statusAfter.lastCommittedTimeslice.toNumber() + 1
+  // `force_reserve` only writes to `Workplan` when the next timeslice to commit is before the start of the
+  // sale's region. This holds except in the last timeslice before a sale rotates.
+  assert(nextTimeslice < saleInfo.regionBegin.toNumber(), 'next timeslice should precede the sale region start')
 
   const workplan = await api.query.broker.workplan([nextTimeslice, core])
   assert(workplan.isSome, '`Workplan` should hold an entry for the core at the next timeslice')
@@ -651,13 +647,124 @@ async function leasesTest(relayClient: Client<any, any>, coretimeClient: Client<
 /**
  * Test `start_sales`.
  *
- * 1. dispatch `start_sales` with an end price and extra cores as `Root`
- * 2. check `CoreCountRequested`, `SalesStarted { price, coreCount }` and `SaleInitialized`
- * 3. check the new `SaleInfo` and `Status`
- * 4. remove `Configuration` from storage, dry-run `start_sales` as `Root`, and check `Uninitialized`
+ * 1. clear `Leases`, `AutoRenewals` and `ForceReservations`, so the sale rotation that `start_sales` runs
+ *    emits no lease, renewal or force-reservation events
+ * 2. dispatch `start_sales` with an end price and extra cores as `Root`, and check
+ *    `CoreCountRequested { coreCount }`, `SalesStarted { price, coreCount }` and `SaleInitialized`
+ * 3. check that `SaleInfo` matches `SaleInitialized`, and that its region follows the bootstrap region
+ *    `start_sales` builds from the next timeslice to commit
+ * 4. check that `Status` was reset, with the core count from step 2
+ * 5. remove `Configuration` from storage, dry-run `start_sales` as `Root`, and check `Uninitialized`
  */
-async function startSalesTest(_relayClient: Client<any, any>, _coretimeClient: Client<any, any>) {
-  throw new Error('not implemented')
+async function startSalesTest(relayClient: Client<any, any>, coretimeClient: Client<any, any>) {
+  const api = coretimeClient.api
+
+  const endPrice = 1_000_000_000_000n
+  const extraCores = 5
+
+  const config = (await api.query.broker.configuration()).unwrap()
+  const regionLength = config.regionLength.toNumber()
+
+  /// 1. clear `Leases`, `AutoRenewals` and `ForceReservations`, so the sale rotation that `start_sales` runs
+  ///    emits no lease, renewal or force-reservation events
+
+  await coretimeClient.dev.setStorage({
+    Broker: {
+      Leases: [],
+      AutoRenewals: [],
+      ForceReservations: [],
+    },
+  })
+
+  // With no leases, the core count is the number of reservations plus the extra cores.
+  const reservationCount = (await api.query.broker.reservations()).length
+  const coreCount = reservationCount + extraCores
+
+  /// 2. dispatch `start_sales` with an end price and extra cores as `Root`, and check
+  ///    `CoreCountRequested { coreCount }`, `SalesStarted { price, coreCount }` and `SaleInitialized`
+
+  const startSalesTx = api.tx.broker.startSales(endPrice, extraCores)
+  await sendXcmFromRelayToCoretime(relayClient, coretimeClient, startSalesTx.method.toHex())
+
+  await relayClient.dev.newBlock()
+  await coretimeClient.dev.newBlock()
+
+  // The sale start and the region bounds are derived from the relay block number.
+  await checkSystemEvents(coretimeClient, 'broker')
+    .redact({ redactKeys: /saleStart|regionBegin|regionEnd/ })
+    .toMatchSnapshot('events after start sales via XCM')
+
+  const events = await api.query.system.events()
+  const brokerEvents = events.filter(({ event }) => event.section === 'broker')
+
+  const coreCountRequestedEvents = brokerEvents.filter(({ event }) => event.method === 'CoreCountRequested')
+  expect(coreCountRequestedEvents.length, '`start_sales` should emit one `CoreCountRequested`').toBe(1)
+  const coreCountRequested = coreCountRequestedEvents[0].event
+  assert(api.events.broker.CoreCountRequested.is(coreCountRequested))
+  expect(coreCountRequested.data.coreCount.toNumber()).toBe(coreCount)
+
+  const salesStartedEvents = brokerEvents.filter(({ event }) => event.method === 'SalesStarted')
+  expect(salesStartedEvents.length, '`start_sales` should emit one `SalesStarted`').toBe(1)
+  const salesStarted = salesStartedEvents[0].event
+  assert(api.events.broker.SalesStarted.is(salesStarted))
+  expect(salesStarted.data.price.toBigInt()).toBe(endPrice)
+  expect(salesStarted.data.coreCount.toNumber()).toBe(coreCount)
+
+  const saleInitializedEvents = brokerEvents.filter(({ event }) => event.method === 'SaleInitialized')
+  expect(saleInitializedEvents.length, '`start_sales` should emit one `SaleInitialized`').toBe(1)
+  const saleInitialized = saleInitializedEvents[0].event
+  assert(api.events.broker.SaleInitialized.is(saleInitialized))
+  // The sale opens at the top of its lead-in, so its start price is at least its end price.
+  expect(saleInitialized.data.startPrice.toBigInt()).toBeGreaterThanOrEqual(saleInitialized.data.endPrice.toBigInt())
+
+  /// 3. check that `SaleInfo` matches `SaleInitialized`, and that its region follows the bootstrap region
+  ///    `start_sales` builds from the next timeslice to commit
+
+  const saleInfo = (await api.query.broker.saleInfo()).unwrap()
+  expect(saleInfo.saleStart.toNumber()).toBe(saleInitialized.data.saleStart.toNumber())
+  expect(saleInfo.leadinLength.toNumber()).toBe(saleInitialized.data.leadinLength.toNumber())
+  expect(saleInfo.endPrice.toBigInt()).toBe(saleInitialized.data.endPrice.toBigInt())
+  expect(saleInfo.regionBegin.toNumber()).toBe(saleInitialized.data.regionBegin.toNumber())
+  expect(saleInfo.regionEnd.toNumber()).toBe(saleInitialized.data.regionEnd.toNumber())
+  expect(saleInfo.idealCoresSold.toNumber()).toBe(saleInitialized.data.idealCoresSold.toNumber())
+  expect(saleInfo.coresOffered.toNumber()).toBe(saleInitialized.data.coresOffered.toNumber())
+
+  expect(saleInfo.leadinLength.toNumber()).toBe(config.leadinLength.toNumber())
+  expect(saleInfo.regionEnd.toNumber()).toBe(saleInfo.regionBegin.toNumber() + regionLength)
+  expect(saleInfo.coresSold.toNumber()).toBe(0)
+  // Reserved cores come first, so the cores on sale start after them.
+  expect(saleInfo.firstCore.toNumber()).toBe(reservationCount)
+  // Every core that is not reserved is offered, up to the configured limit.
+  const limitCoresOffered = config.limitCoresOffered.isSome ? config.limitCoresOffered.unwrap().toNumber() : Infinity
+  expect(saleInfo.coresOffered.toNumber()).toBe(Math.min(limitCoresOffered, extraCores))
+
+  /// 4. check that `Status` was reset, with the core count from step 2
+
+  // `start_sales` sets the last committed timeslice to one before the bootstrap region, which begins one
+  // region before the first sale's region.
+  const status = (await api.query.broker.status()).unwrap()
+  expect(status.coreCount.toNumber()).toBe(coreCount)
+  expect(status.privatePoolSize.toNumber()).toBe(0)
+  expect(status.systemPoolSize.toNumber()).toBe(0)
+  expect(status.lastCommittedTimeslice.toNumber()).toBe(saleInfo.regionBegin.toNumber() - regionLength - 1)
+
+  /// 5. remove `Configuration` from storage, dry-run `start_sales` as `Root`, and check `Uninitialized`
+
+  await coretimeClient.dev.setStorage({
+    Broker: {
+      Configuration: null,
+    },
+  })
+  expect((await api.query.broker.configuration()).isNone).toBe(true)
+
+  const uninitializedResult = await dryRunAsRoot(coretimeClient, startSalesTx)
+  assert(uninitializedResult.isOk, 'dry run API call should succeed')
+
+  const uninitializedExecution = uninitializedResult.asOk.executionResult
+  assert(uninitializedExecution.isErr, '`start_sales` without a configuration should fail')
+  const uninitializedError = uninitializedExecution.asErr.error
+  assert(uninitializedError.isModule)
+  expect(api.errors.broker.Uninitialized.is(uninitializedError.asModule)).toBe(true)
 }
 
 /**
@@ -1078,7 +1185,6 @@ export function baseBrokerE2ETests<
             kind: 'test',
             label: 'start sales',
             testFn: async () => await startSalesTest(relayClient, coretimeClient),
-            flags: notImplemented,
           },
           {
             kind: 'test',
